@@ -67,6 +67,21 @@
     opacity:0;pointer-events:none;transition:.25s;z-index:20}
   .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
   .hidden{display:none!important}
+  /* 长按到达阈值：明显高亮，提示可以松手 */
+  .item.pressing.ready{background:var(--accent);color:#fff;transform:scale(.97)}
+  .item.pressing.ready .p, .item.pressing.ready .pin{color:rgba(255,255,255,.85)}
+  /* 复制失败时的兜底面板 */
+  .sheet-mask{position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:30;display:flex;align-items:flex-end;justify-content:center}
+  .sheet{width:100%;max-width:720px;background:var(--card);border-radius:18px 18px 0 0;
+    padding:16px 16px calc(16px + env(safe-area-inset-bottom,0px));box-shadow:0 -8px 30px rgba(0,0,0,.2)}
+  .sheet h2{font-size:18px;margin:0 0 4px}
+  .sheet p{margin:0 0 10px;color:var(--sub);font-size:13px}
+  .sheet textarea{width:100%;min-height:0;height:34vh;border:1px solid var(--line);border-radius:10px;
+    padding:10px 12px;font-size:16px;background:var(--bg);color:var(--text);-webkit-user-select:text;user-select:text}
+  .sheet .row{display:flex;gap:10px;margin-top:12px}
+  .sheet .row button{flex:1;border:0;border-radius:12px;padding:14px;font-size:17px;font-weight:600;cursor:pointer}
+  .sheet .primary{background:var(--accent);color:#fff}
+  .sheet .secondary{background:var(--line);color:var(--text)}
 </style>
 </head>
 <body>
@@ -108,6 +123,17 @@
   </section>
 </div>
 <div class="toast" id="toast"></div>
+<div class="sheet-mask hidden" id="copySheet">
+  <div class="sheet" role="dialog" aria-modal="true">
+    <h2>复制记事</h2>
+    <p>自动复制没有成功。点下面的「复制」按钮，或长按文本框选择「拷贝」。</p>
+    <textarea id="copySheetText" readonly></textarea>
+    <div class="row">
+      <button class="secondary" id="copySheetClose">关闭</button>
+      <button class="primary" id="copySheetBtn">复制</button>
+    </div>
+  </div>
+</div>
 
 <script>
 (() => {
@@ -146,40 +172,115 @@
     clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 1600);
   }
 
-  // 同步复制（execCommand）：在用户手势（如松手 pointerup/touchend）中调用，iOS 才允许
-  function copySync(text){
-    const active = document.activeElement;
+  // ---------- 复制 ----------
+  // iOS 只允许在用户手势（touchend / click 等）的同步调用栈里写剪贴板。
+  // 所有方法都在手势处理函数里同步发起，返回 Promise<boolean>；提示文字等结果出来后再显示。
+  const copyDiags = [];
+  function diag(m){ copyDiags.push(m); if (copyDiags.length > 12) copyDiags.shift(); }
+
+  // execCommand：用 contenteditable 元素 + Range 选中（iOS 对 textarea 的程序选中经常无效）
+  function copyExecEditable(text){
     const sel = window.getSelection();
-    const saved = sel && sel.rangeCount ? sel.getRangeAt(0) : null;
+    const saved = sel && sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
+    const div = document.createElement('div');
+    div.contentEditable = 'true';
+    div.setAttribute('aria-hidden', 'true');
+    div.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;padding:0;overflow:hidden;opacity:0.01;font-size:16px;white-space:pre-wrap;z-index:-1;-webkit-user-select:text;user-select:text';
+    div.textContent = text; // white-space:pre-wrap 保留换行
+    document.body.appendChild(div);
+    let ok = false;
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(div);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      ok = document.execCommand('copy');
+    } catch (e) { diag('exec(ce) 异常 ' + (e && e.name)); }
+    div.remove();
+    try { sel.removeAllRanges(); if (saved) sel.addRange(saved); } catch {}
+    diag('exec(ce)=' + ok);
+    return ok;
+  }
+  // execCommand：textarea 方式（其他浏览器）
+  function copyExecTextarea(text){
+    const active = document.activeElement;
     const ta = document.createElement('textarea');
     ta.value = text;
     ta.contentEditable = 'true';
     ta.readOnly = false;
     ta.setAttribute('aria-hidden','true');
-    // 放在可视区域内、透明，iOS 才能选中
-    ta.style.cssText = 'position:fixed;top:0;left:0;width:2em;height:2em;padding:0;border:0;outline:none;box-shadow:none;background:transparent;opacity:0;font-size:16px;z-index:-1';
+    ta.style.cssText = 'position:fixed;top:0;left:0;width:2em;height:2em;padding:0;border:0;outline:none;box-shadow:none;background:transparent;opacity:0.01;font-size:16px;z-index:-1';
     document.body.appendChild(ta);
     let ok = false;
     try {
       ta.focus({preventScroll:true});
       ta.select();
-      // 注意：不要再用 Range 选中 textarea 本身，否则会清掉 textarea 内的文字选区
       ta.setSelectionRange(0, text.length);
       ok = document.execCommand('copy');
-    } catch {}
+    } catch (e) { diag('exec(ta) 异常 ' + (e && e.name)); }
     ta.remove();
-    try { sel.removeAllRanges(); if (saved) sel.addRange(saved); } catch {}
     if (active && active !== document.body && active.focus) { try { active.focus({preventScroll:true}); } catch {} }
+    diag('exec(ta)=' + ok);
     return ok;
   }
-  // 在用户手势中调用：返回 Promise<boolean>
-  function copyText(text){
-    if (copySync(text)) return Promise.resolve(true);
-    if (navigator.clipboard && window.isSecureContext) {
-      return navigator.clipboard.writeText(text).then(() => true, () => false);
-    }
-    return Promise.resolve(false);
+  function canAsyncClipboard(){
+    return !!(navigator.clipboard && window.isSecureContext);
   }
+  // 在用户手势中同步调用
+  function copyFromGesture(text){
+    copyDiags.length = 0;
+    const pending = [];
+    if (canAsyncClipboard()) {
+      // 1) ClipboardItem + clipboard.write
+      if (navigator.clipboard.write && window.ClipboardItem) {
+        try {
+          const item = new ClipboardItem({ 'text/plain': new Blob([text], { type: 'text/plain' }) });
+          pending.push(navigator.clipboard.write([item]).then(() => { diag('write(item)=ok'); return true; },
+            e => { diag('write(item)=' + (e && e.name)); return false; }));
+        } catch (e) { diag('write(item) 异常 ' + (e && e.name)); }
+      }
+      // 2) clipboard.writeText
+      if (navigator.clipboard.writeText) {
+        try {
+          pending.push(navigator.clipboard.writeText(text).then(() => { diag('writeText=ok'); return true; },
+            e => { diag('writeText=' + (e && e.name)); return false; }));
+        } catch (e) { diag('writeText 异常 ' + (e && e.name)); }
+      }
+    } else {
+      diag('无 navigator.clipboard');
+    }
+    // 3) execCommand（同步）
+    let syncOk = false;
+    try { syncOk = copyExecEditable(text); } catch {}
+    if (!syncOk) { try { syncOk = copyExecTextarea(text); } catch {} }
+    if (syncOk) return Promise.resolve(true);
+    if (!pending.length) return Promise.resolve(false);
+    return Promise.all(pending).then(rs => rs.some(Boolean));
+  }
+
+  // 兜底面板
+  let sheetText = '';
+  function showCopySheet(text){
+    sheetText = text;
+    const ta = $('copySheetText');
+    ta.value = text;
+    $('copySheet').classList.remove('hidden');
+    try { ta.focus({preventScroll:true}); ta.setSelectionRange(0, text.length); } catch {}
+  }
+  function hideCopySheet(){ $('copySheet').classList.add('hidden'); }
+  $('copySheetClose').addEventListener('click', hideCopySheet);
+  $('copySheet').addEventListener('click', e => { if (e.target === $('copySheet')) hideCopySheet(); });
+  $('copySheetBtn').addEventListener('click', () => {
+    // 直接点击 = 有效手势
+    copyFromGesture(sheetText).then(ok => {
+      if (ok) { hideCopySheet(); toast('已复制整条记事'); }
+      else {
+        const ta = $('copySheetText');
+        try { ta.focus({preventScroll:true}); ta.setSelectionRange(0, ta.value.length); } catch {}
+        toast('仍无法自动复制，请长按上方文本选择「拷贝」');
+      }
+    });
+  });
 
   // ---------- 列表 ----------
   function render(){
@@ -200,68 +301,141 @@
   }
 
   // 长按复制 / 点按打开
-  // 按住超过 550ms 视为“长按已就绪”，在松手（pointerup/touchend，属于用户手势）时执行复制，
-  // 这样 iOS Safari / 主屏幕模式才会允许写入剪贴板；定时器到点时不直接复制。
+  // 按住 >= 550ms 视为长按（条目变成橙色，提示可松手）。
+  // 复制在松手时同步发起：优先在 touchend（iOS 上最可靠的手势），pointerup 作为补充；
+  // 若仍失败，再在随后的 click 事件里同步重试一次；都失败则弹出兜底面板。
   (function bindPress(){
     const list = $('list');
     let timer = null, startX = 0, startY = 0, startT = 0, el = null, id = null;
-    let ready = false, moved = false, suppressClick = false, activePointer = null;
+    let ready = false, moved = false, activePointer = null, touchActive = false;
+    let suppressClick = false, suppressTimer = null;
+    function setSuppress(){
+      suppressClick = true; clearTimeout(suppressTimer);
+      // 若长按后浏览器没有派发 click，过期后恢复正常点按
+      suppressTimer = setTimeout(() => { suppressClick = false; }, 700);
+    }
+    let job = null; // 当前长按复制任务 { text, done, ok, retried }
 
     function clearTimer(){ clearTimeout(timer); timer = null; }
-    function reset(){ clearTimer(); if (el) el.classList.remove('pressing'); el = null; ready = false; activePointer = null; }
+    function reset(){
+      clearTimer();
+      if (el) el.classList.remove('pressing', 'ready');
+      el = null; ready = false; activePointer = null;
+    }
 
     function begin(x, y, target){
       const item = target.closest && target.closest('.item'); if (!item) return false;
       reset();
-      el = item; id = item.dataset.id; moved = false; suppressClick = false;
+      el = item; id = item.dataset.id; moved = false; suppressClick = false; job = null;
       startX = x; startY = y; startT = Date.now();
       el.classList.add('pressing');
       timer = setTimeout(() => {
         timer = null; ready = true;
+        if (el) el.classList.add('ready'); // 视觉反馈：已达到长按时间
         if (navigator.vibrate) navigator.vibrate(30);
       }, LONG_PRESS_MS);
       return true;
     }
     function move(x, y){
       if (el && (Math.abs(x-startX) > MOVE_TOLERANCE || Math.abs(y-startY) > MOVE_TOLERANCE)) {
-        moved = true; clearTimer(); ready = false; if (el) el.classList.remove('pressing');
+        moved = true; clearTimer(); ready = false;
+        if (el) el.classList.remove('pressing', 'ready');
       }
     }
-    // 在松手事件中同步调用
+    function finishJob(j){
+      if (j.done) return;
+      j.done = true;
+      if (j.ok) { toast('已复制整条记事'); return; }
+      // 给随后的 click 一点时间重试
+      setTimeout(() => {
+        if (j.ok) return;
+        if (!j.retried && j.clickSeen) return; // click 重试进行中，由它决定
+        showCopySheet(j.text);
+      }, 400);
+    }
+    // 必须在手势处理函数中同步调用
+    function startCopy(noteId){
+      const n = notes.find(x => x.id === noteId); if (!n) return;
+      const j = { text: fullText(n), done: false, ok: false, retried: false, clickSeen: false };
+      job = j;
+      copyFromGesture(j.text).then(ok => {
+        if (ok) { j.ok = true; if (!j.done) { j.done = true; toast('已复制整条记事'); } }
+        else finishJob(j);
+      });
+    }
+    // 松手
     function end(){
       if (!el) return;
       const held = Date.now() - startT;
       const isLong = !moved && (ready || held >= LONG_PRESS_MS);
       const noteId = id;
       reset();
+      touchActive = false;
       if (!isLong) return;
-      suppressClick = true;
-      const n = notes.find(x => x.id === noteId); if (!n) return;
-      copyText(fullText(n)).then(ok => toast(ok ? '已复制整条记事' : '复制失败，请在编辑页点“复制”'));
+      setSuppress();
+      if (job) return; // 已由另一个松手事件处理
+      startCopy(noteId);
     }
-    function abort(){ if (el) { suppressClick = ready; reset(); } }
+    function abort(){ if (el) { if (ready) setSuppress(); reset(); } touchActive = false; }
 
-    if (window.PointerEvent) {
-      list.addEventListener('pointerdown', e => {
-        if (e.button !== undefined && e.button !== 0) return;
-        if (begin(e.clientX, e.clientY, e.target)) activePointer = e.pointerId;
-      });
-      list.addEventListener('pointermove', e => { if (activePointer === null || e.pointerId === activePointer) move(e.clientX, e.clientY); });
-      list.addEventListener('pointerup', e => { if (activePointer === null || e.pointerId === activePointer) end(); });
-      list.addEventListener('pointercancel', abort);
-      list.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') abort(); });
-    } else {
-      list.addEventListener('touchstart', e => { const t = e.changedTouches[0]; begin(t.clientX, t.clientY, e.target); }, {passive:true});
-      list.addEventListener('touchmove', e => { const t = e.changedTouches[0]; move(t.clientX, t.clientY); }, {passive:true});
-      list.addEventListener('touchend', end);
-      list.addEventListener('touchcancel', abort);
-      list.addEventListener('mousedown', e => { if (e.button === 0) begin(e.clientX, e.clientY, e.target); });
-      list.addEventListener('mousemove', e => move(e.clientX, e.clientY));
-      list.addEventListener('mouseup', end);
-    }
+    // 触摸：用 touch 事件（passive:false，长按松手时阻止默认行为，避免后续合成事件干扰）
+    list.addEventListener('touchstart', e => {
+      if (e.touches.length !== 1) { abort(); return; }
+      const t = e.changedTouches[0];
+      touchActive = begin(t.clientX, t.clientY, e.target);
+    }, {passive:true});
+    list.addEventListener('touchmove', e => {
+      if (!touchActive) return;
+      const t = e.changedTouches[0]; move(t.clientX, t.clientY);
+    }, {passive:true});
+    list.addEventListener('touchend', e => {
+      if (!touchActive) return;
+      // 不调用 preventDefault：否则浏览器不再派发随后的 click，下一次点按会被误判为“长按后的 click”
+      end();
+    }, {passive:false});
+    list.addEventListener('touchcancel', e => {
+      // 系统取消触摸：若长按已就绪，先尝试复制（可能不被允许），否则给出兜底面板
+      if (touchActive && el && !moved && ready) {
+        const noteId = id; setSuppress(); reset(); touchActive = false;
+        const n = notes.find(x => x.id === noteId);
+        if (n) { showCopySheet(fullText(n)); }
+        return;
+      }
+      abort();
+    }, {passive:true});
+
+    // 鼠标 / 触控笔
+    list.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'touch') return;
+      if (e.button !== undefined && e.button !== 0) return;
+      if (begin(e.clientX, e.clientY, e.target)) activePointer = e.pointerId;
+    });
+    list.addEventListener('pointermove', e => {
+      if (e.pointerType === 'touch') return;
+      if (activePointer !== null && e.pointerId === activePointer) move(e.clientX, e.clientY);
+    });
+    list.addEventListener('pointerup', e => {
+      if (e.pointerType === 'touch') return;
+      if (activePointer !== null && e.pointerId === activePointer) end();
+    });
+    list.addEventListener('pointercancel', e => { if (e.pointerType !== 'touch') abort(); });
+    list.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') abort(); });
+
     list.addEventListener('click', e => {
       const item = e.target.closest('.item'); if (!item) return;
-      if (suppressClick) { suppressClick = false; e.preventDefault(); e.stopPropagation(); return; } // 长按后不打开
+      if (suppressClick) {
+        suppressClick = false; clearTimeout(suppressTimer); e.preventDefault(); e.stopPropagation();
+        const j = job;
+        if (j && !j.ok && !j.retried) {
+          // click 也是有效手势：同步再试一次
+          j.retried = true; j.clickSeen = true;
+          copyFromGesture(j.text).then(ok => {
+            if (ok) { j.ok = true; if (!j.done) { j.done = true; } toast('已复制整条记事'); hideCopySheet(); }
+            else if (!j.ok) { j.done = true; showCopySheet(j.text); }
+          });
+        }
+        return;
+      } // 长按后不打开
       openNote(item.dataset.id);
     });
     list.addEventListener('contextmenu', e => { if (e.target.closest('.item')) e.preventDefault(); });
@@ -321,7 +495,8 @@
   });
   $('copyBtn').addEventListener('click', async () => {
     saveCurrent(); const n = notes.find(x => x.id === currentId);
-    toast(await copyText(fullText(n)) ? '已复制整条记事' : '复制失败');
+    const text = fullText(n);
+    copyFromGesture(text).then(ok => { if (ok) toast('已复制整条记事'); else showCopySheet(text); });
   });
   $('delBtn').addEventListener('click', () => {
     if (!confirm('删除这条记事？删除后无法恢复。')) return;
@@ -358,9 +533,21 @@
 
   render();
 
-  // 离线可用
+  // 离线可用 + 及时更新：新版本 SW 激活后自动刷新一次
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-    window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloading = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloading) return; // 首次安装不刷新
+      reloading = true; location.reload();
+    });
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(reg => {
+        reg.update().catch(() => {});
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+        window.addEventListener('pageshow', () => reg.update().catch(() => {}));
+      }).catch(() => {});
+    });
   }
 })();
 </script>
