@@ -1,6 +1,6 @@
 // 记事本离线缓存（版本化缓存名；全部使用相对路径，适配 /<repo>/ 子路径）
-// v2：页面/HTML 改为 network-first，保证联网时总能拿到最新版本；其他静态资源 cache-first。
-const CACHE = 'notepad-v2';
+// v3：页面/HTML 改为 network-first，保证联网时总能拿到最新版本；其他静态资源 cache-first。
+const CACHE = 'notepad-v3';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './apple-touch-icon.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {

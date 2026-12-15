@@ -43,7 +43,16 @@
     -webkit-user-drag:none;touch-action:pan-y;
     transition:background .15s, transform .15s}
   .item:last-child{border-bottom:0}
+  .item{display:flex;align-items:center;gap:8px}
+  .item .info{flex:1;min-width:0}
   .item *{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;pointer-events:none}
+  /* 每行右侧的复制按钮：至少 44x44pt，方便点按 */
+  .item .copy-btn{pointer-events:auto;flex:none;min-width:56px;min-height:44px;padding:0 12px;margin:-6px -6px -6px 0;
+    border:0;border-radius:10px;background:rgba(255,159,10,.12);color:var(--accent);
+    font:inherit;font-size:15px;font-weight:600;cursor:pointer;touch-action:manipulation}
+  .item .copy-btn:active{background:rgba(255,159,10,.28)}
+  .item.pressing.ready .copy-btn{background:rgba(255,255,255,.25);color:#fff}
+  .ver{text-align:center;color:var(--sub);font-size:11px;opacity:.7;margin-top:6px}
   .item.pressing{background:var(--press);transform:scale(.985)}
   .item .t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .item .p{color:var(--sub);font-size:14px;display:flex;gap:8px;overflow:hidden}
@@ -101,7 +110,8 @@
     <main>
       <div class="list" id="list"></div>
       <div class="empty hidden" id="empty">还没有记事，点右下角 ＋ 新建</div>
-      <div class="hint">点按打开编辑，长按复制整条记事</div>
+      <div class="hint">点按打开编辑，长按或点右侧「复制」复制整条记事</div>
+      <div class="ver" id="ver">版本 v3</div>
     </main>
     <button class="fab" id="newBtn" title="新建记事">＋</button>
   </section>
@@ -291,8 +301,11 @@
       const firstBodyLine = n.title ? n.body : n.body.split('\n').slice(1).join(' ');
       const preview = firstBodyLine.replace(/\s+/g,' ').trim() || '无更多内容';
       return `<div class="item" data-id="${n.id}">
-        <div class="t">${n.pinned ? '<span class="pin">📌</span>' : ''}${esc(displayTitle(n))}</div>
-        <div class="p"><span>${fmt(n.updated)}</span><span>${esc(preview.slice(0,80))}</span></div>
+        <div class="info">
+          <div class="t">${n.pinned ? '<span class="pin">📌</span>' : ''}${esc(displayTitle(n))}</div>
+          <div class="p"><span>${fmt(n.updated)}</span><span>${esc(preview.slice(0,80))}</span></div>
+        </div>
+        <button type="button" class="copy-btn" data-id="${n.id}" aria-label="复制这条记事">复制</button>
       </div>`;
     }).join('');
     $('list').classList.toggle('hidden', shown.length === 0);
@@ -324,6 +337,7 @@
     }
 
     function begin(x, y, target){
+      if (target.closest && target.closest('.copy-btn')) return false; // 复制按钮不参与长按
       const item = target.closest && target.closest('.item'); if (!item) return false;
       reset();
       el = item; id = item.dataset.id; moved = false; suppressClick = false; job = null;
@@ -420,6 +434,17 @@
     });
     list.addEventListener('pointercancel', e => { if (e.pointerType !== 'touch') abort(); });
     list.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') abort(); });
+
+    // 行内「复制」按钮：直接点按就是有效的用户手势，在 click 里同步发起复制
+    list.addEventListener('click', e => {
+      const btn = e.target.closest && e.target.closest('.copy-btn');
+      if (!btn) return;
+      e.preventDefault(); e.stopPropagation();
+      suppressClick = false; clearTimeout(suppressTimer);
+      const n = notes.find(x => x.id === btn.dataset.id); if (!n) return;
+      const text = fullText(n);
+      copyFromGesture(text).then(ok => { if (ok) toast('已复制整条记事'); else showCopySheet(text); });
+    }, true);
 
     list.addEventListener('click', e => {
       const item = e.target.closest('.item'); if (!item) return;
